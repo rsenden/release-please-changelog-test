@@ -56,14 +56,23 @@ jobs:
             *) echo "::error::PR #$PR_NUMBER is not mergeable (mergeable=$mergeable, state=$mstate)"; exit 1;;
           esac
 
-          # Explicitly require all checks on the PR head commit to have passed. Branch protection
-          # would also enforce required checks, but is bypassed if the merging token has bypass rights.
-          gh api --paginate "repos/$REPO/commits/$sha/check-runs" --jq '.check_runs[] | [.name, .status, (.conclusion // "")] | @tsv' > checks.tsv
-          gh api "repos/$REPO/commits/$sha/status" --jq '.statuses[] | [.context, (if .state == "pending" then "in_progress" else "completed" end), .state] | @tsv' >> checks.tsv
-          echo "Checks on $sha:"; cat checks.tsv
-          [ -s checks.tsv ] || { echo "::error::No checks found on $sha"; exit 1; }
-          bad=$(awk -F'\t' -v ign="$IGNORED_CHECKS" '$1 !~ ign && ($2 != "completed" || $3 !~ /^(success|skipped|neutral)$/)' checks.tsv)
-          [ -z "$bad" ] || { echo "::error::Checks pending or failed on $sha:"; echo "$bad"; exit 1; }
+          # Explicitly require all checks on the PR head commit to have passed, waiting for pending
+          # checks. Branch protection would also enforce required checks, but is bypassed if the
+          # merging token has bypass rights.
+          deadline=$((SECONDS + 1800))
+          while :; do
+            gh api --paginate "repos/$REPO/commits/$sha/check-runs" --jq '.check_runs[] | [.name, .status, (.conclusion // "")] | @tsv' > checks.tsv
+            gh api "repos/$REPO/commits/$sha/status" --jq '.statuses[] | [.context, (if .state == "pending" then "in_progress" else "completed" end), .state] | @tsv' >> checks.tsv
+            [ -s checks.tsv ] || { echo "::error::No checks found on $sha"; exit 1; }
+            failed=$(awk -F'\t' -v ign="$IGNORED_CHECKS" '$1 !~ ign && $2 == "completed" && $3 !~ /^(success|skipped|neutral)$/' checks.tsv)
+            pending=$(awk -F'\t' -v ign="$IGNORED_CHECKS" '$1 !~ ign && $2 != "completed"' checks.tsv)
+            [ -z "$failed" ] || { echo "::error::Checks failed on $sha:"; echo "$failed"; exit 1; }
+            [ -z "$pending" ] && break
+            [ $SECONDS -lt $deadline ] || { echo "::error::Timed out waiting for checks on $sha:"; echo "$pending"; exit 1; }
+            echo "Waiting for: $(cut -f1 <<< "$pending" | paste -sd, -)"; sleep 20
+            [ "$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha)" = "$sha" ] || { echo "::error::PR head changed while waiting; re-run /merge"; exit 1; }
+          done
+          echo "All checks passed on $sha:"; cat checks.tsv
           gh api -X PUT "repos/$REPO/pulls/$PR_NUMBER/merge" -f merge_method=squash -f sha="$sha" \
             -f commit_title="$(head -n1 msg.txt)" -f commit_message="$(tail -n +3 msg.txt)" > merge.json
           merged=$(jq -r .sha merge.json)
