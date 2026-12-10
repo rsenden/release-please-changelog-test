@@ -15,8 +15,10 @@ permissions:
   checks: read
   statuses: read
   actions: write
+# Per PR: GitHub keeps only one pending run per group, so a global group would cancel queued
+# merges of other PRs (and every PR comment triggers this workflow).
 concurrency:
-  group: pr-merge
+  group: pr-merge-${{ inputs.pr || github.event.issue.number }}
   cancel-in-progress: false
 jobs:
   merge:
