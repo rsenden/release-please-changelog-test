@@ -62,21 +62,4 @@ jobs:
         with:
           fetch-depth: 0
       - name: Fast-forward dev to rel
-        run: |
-          rel="$GITHUB_REF_NAME"; dev="dev/${rel#rel/}"
-          git fetch -q origin "$dev"
-          if git merge-base --is-ancestor "origin/$dev" "$GITHUB_SHA"; then
-            git push origin "$GITHUB_SHA:refs/heads/$dev"
-            echo "Fast-forwarded $dev to $GITHUB_SHA ($TAG)" | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          { echo "## :x: Cannot fast-forward \`$dev\` to \`$rel\` after release $TAG"
-            echo "\`$dev\` contains commits that are not on \`$rel\`:"; echo '```'
-            git log --oneline "$GITHUB_SHA..origin/$dev"; echo '```'
-            echo "Release commits that must be brought into \`$dev\` manually:"; echo '```'
-            git log --oneline "origin/$dev..$GITHUB_SHA"; echo '```'
-          } > report.md
-          cat report.md >> "$GITHUB_STEP_SUMMARY"
-          gh issue create -R "$GITHUB_REPOSITORY" -t "Release $TAG: failed to sync $rel back to $dev" -F report.md
-          echo "::error::$dev has moved on since promotion; cannot fast-forward to $rel"
-          exit 1
+        run: python3 .github/scripts/flow.py sync-dev --branch "$GITHUB_REF_NAME" --sha "$GITHUB_SHA" --tag "$TAG"
