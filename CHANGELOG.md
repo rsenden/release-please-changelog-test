@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.2](https://github.com/rsenden/release-please-changelog-test/compare/v1.1.1...v1.1.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* `fcli x y`: N1 fix via flow.py merge ([e38d24b](https://github.com/rsenden/release-please-changelog-test/commit/e38d24b8268d43322c82f76c5131aba70fac1621))
+* X2 merged after promotion ([080df91](https://github.com/rsenden/release-please-changelog-test/commit/080df913b50c96e58b00db0758e4fb324a8ab248))
+
 ## [1.1.1](https://github.com/rsenden/release-please-changelog-test/compare/v1.1.0...v1.1.1) (2026-12-10)
 
 
