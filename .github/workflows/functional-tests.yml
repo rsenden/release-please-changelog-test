@@ -30,12 +30,26 @@ jobs:
           ref: ${{ inputs.sha || github.event.workflow_run.head_sha }}
       - name: Set pending status
         run: gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=pending -f context=functional-tests -f target_url="$URL" > /dev/null
-      - name: Run tests
+      - id: tests
+        name: Run tests
+        # Simulates fcli functional tests: tests annotated as known-flaky that still fail after
+        # retries are reported as warnings and don't fail the run
         run: |
-          if git log -1 --format=%B | grep -q '\[fail-ftest\]'; then echo "::error::Simulated functional test failure"; exit 1; fi
+          msg=$(git log -1 --format=%B)
+          if grep -q '\[fail-ftest\]' <<< "$msg"; then echo "::error::Simulated functional test failure"; exit 1; fi
+          flaky=0
+          if grep -q '\[flaky-ftest\]' <<< "$msg"; then
+            echo "::warning::Known-flaky test FoDSastScanSpec 'start scan' failed after 2 retries"; flaky=1
+          fi
+          echo "flaky=$flaky" >> "$GITHUB_OUTPUT"
           echo "Functional tests passed for $SHA"
       - name: Set final status
         if: always()
+        env:
+          FLAKY: ${{ steps.tests.outputs.flaky }}
         run: |
-          state=$([ "${{ job.status }}" = success ] && echo success || echo failure)
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=$state -f context=functional-tests -f target_url="$URL" > /dev/null
+          if [ "${{ job.status }}" != success ]; then state=failure desc="Failed"
+          elif [ "${FLAKY:-0}" != 0 ]; then state=success desc="Passed; $FLAKY known-flaky test(s) failed, see run"
+          else state=success desc="Passed"; fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=$state -f context=functional-tests \
+            -f description="$desc" -f target_url="$URL" > /dev/null
