@@ -1,0 +1,13 @@
+# Simulated PR check: fails if the PR adds a file named fail-*.txt, takes 3 minutes for slow-*.txt
+name: Unit tests
+on:
+  pull_request:
+    branches: ['dev/**']
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          if ls slow-*.txt 2>/dev/null; then sleep 180; fi
+          if ls fail-*.txt 2>/dev/null; then echo "::error::Simulated test failure"; exit 1; fi

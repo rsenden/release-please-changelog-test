@@ -1,0 +1,82 @@
+# Simulates fcli's ci.yml: release-please on rel/**, build, release PR, publish, and sync rel back to dev.
+name: Build and release
+on:
+  push:
+    branches: ['dev/**', 'rel/**']
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.rp.outputs.release_created }}
+      tag_name: ${{ steps.rp.outputs.tag_name }}
+    steps:
+      - id: rp
+        if: startsWith(github.ref_name, 'rel/')
+        uses: googleapis/release-please-action@v5
+        with:
+          skip-github-pull-request: true
+          target-branch: ${{ github.ref_name }}
+          release-type: simple
+  build:
+    needs: create-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: |
+          echo "Building $GITHUB_SHA"
+          if git log -1 --format=%B | grep -q '\[fail-build\]'; then echo "::error::Simulated build failure"; exit 1; fi
+  release-pr:
+    needs: build
+    if: startsWith(github.ref_name, 'rel/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: googleapis/release-please-action@v5
+        with:
+          skip-github-release: true
+          target-branch: ${{ github.ref_name }}
+          release-type: simple
+  publish:
+    needs: [create-release, build]
+    if: needs.create-release.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Publishing ${{ needs.create-release.outputs.tag_name }}"
+  sync-dev:
+    needs: [create-release, publish]
+    if: needs.create-release.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.create-release.outputs.tag_name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Fast-forward dev to rel
+        run: |
+          rel="$GITHUB_REF_NAME"; dev="dev/${rel#rel/}"
+          git fetch -q origin "$dev"
+          if git merge-base --is-ancestor "origin/$dev" "$GITHUB_SHA"; then
+            git push origin "$GITHUB_SHA:refs/heads/$dev"
+            echo "Fast-forwarded $dev to $GITHUB_SHA ($TAG)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          { echo "## :x: Cannot fast-forward \`$dev\` to \`$rel\` after release $TAG"
+            echo "\`$dev\` contains commits that are not on \`$rel\`:"; echo '```'
+            git log --oneline "$GITHUB_SHA..origin/$dev"; echo '```'
+            echo "Release commits that must be brought into \`$dev\` manually:"; echo '```'
+            git log --oneline "origin/$dev..$GITHUB_SHA"; echo '```'
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          gh issue create -R "$GITHUB_REPOSITORY" -t "Release $TAG: failed to sync $rel back to $dev" -F report.md
+          echo "::error::$dev has moved on since promotion; cannot fast-forward to $rel"
+          exit 1

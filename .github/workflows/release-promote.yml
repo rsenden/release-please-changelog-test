@@ -1,0 +1,57 @@
+# Promotes a dev/** commit to the corresponding rel/** branch (fast-forward), after verifying
+# that build and functional tests passed for that commit. Release-please then updates the release PR.
+name: 'Release: promote'
+run-name: 'Release: promote ${{ inputs.branch }} ${{ inputs.sha }}'
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Dev branch to promote
+        default: dev/v1.x
+      sha:
+        description: Expected dev branch head commit (default; current head)
+        required: false
+permissions:
+  contents: write
+  actions: write
+  statuses: read
+concurrency:
+  group: release-${{ inputs.branch }}
+  cancel-in-progress: false
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DEV: ${{ inputs.branch }}
+      INPUT_SHA: ${{ inputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Verify
+        run: |
+          [[ "$DEV" == dev/* ]] || { echo "::error::$DEV is not a dev/* branch"; exit 1; }
+          rel="rel/${DEV#dev/}"; echo "REL=$rel" >> "$GITHUB_ENV"
+          git fetch -q origin "$DEV" "$rel"
+          head=$(git rev-parse "origin/$DEV")
+          sha=$(git rev-parse --verify "${INPUT_SHA:-$head}^{commit}") || { echo "::error::Unknown commit $INPUT_SHA"; exit 1; }
+          echo "SHA=$sha" >> "$GITHUB_ENV"
+          err=0; e(){ echo "::error::$*"; err=1; }
+          # Promoting anything but the current head would make the post-release sync fail
+          [ "$sha" = "$head" ] || e "$sha is not the current head of $DEV ($head)"
+          git merge-base --is-ancestor "origin/$rel" "$sha" || e "$rel is not an ancestor of $sha; cannot fast-forward"
+          [ -n "$(git rev-list "origin/$rel..$sha")" ] || e "Nothing to promote; $rel already contains $sha"
+          build=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?head_sha=$sha&status=success" --jq '.total_count')
+          [ "$build" -gt 0 ] || e "No successful 'Build and release' run found for $sha"
+          # Statuses are returned newest first
+          ftest=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/statuses" --jq '[.[] | select(.context == "functional-tests")][0].state // "missing"')
+          [ "$ftest" = success ] || e "Functional tests status for $sha is '$ftest', expected 'success'"
+          { echo "### Promote \`$DEV\` → \`$rel\` at \`${sha:0:10}\`"; echo "Successful builds: $build, functional tests: $ftest"
+            echo; echo "Commits to be released:"; echo '```'; git log --format='%h %s' "origin/$rel..$sha"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $err
+      - name: Fast-forward
+        run: |
+          git push origin "$SHA:refs/heads/$REL"
+          # Pushes by GITHUB_TOKEN don't trigger workflows; not needed once using an App token
+          gh workflow run build.yml -R "$GITHUB_REPOSITORY" --ref "$REL"

@@ -1,0 +1,41 @@
+# Simulates fcli's verify-release.yml. Records the outcome as a 'functional-tests' commit status
+# on the tested commit, which the promote workflow requires.
+name: Functional tests
+run-name: Functional tests for ${{ inputs.sha || github.event.workflow_run.head_sha }}
+on:
+  workflow_run:
+    workflows: ['Build and release']
+    types: [completed]
+    branches: ['dev/**']
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit to test (must have a successful build)
+        required: true
+permissions:
+  contents: read
+  statuses: write
+  actions: read
+jobs:
+  test:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ inputs.sha || github.event.workflow_run.head_sha }}
+      URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.sha || github.event.workflow_run.head_sha }}
+      - name: Set pending status
+        run: gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=pending -f context=functional-tests -f target_url="$URL" > /dev/null
+      - name: Run tests
+        run: |
+          if git log -1 --format=%B | grep -q '\[fail-ftest\]'; then echo "::error::Simulated functional test failure"; exit 1; fi
+          echo "Functional tests passed for $SHA"
+      - name: Set final status
+        if: always()
+        run: |
+          state=$([ "${{ job.status }}" = success ] && echo success || echo failure)
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=$state -f context=functional-tests -f target_url="$URL" > /dev/null

@@ -12,6 +12,9 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  checks: read
+  statuses: read
+  actions: write
 concurrency:
   group: pr-merge
   cancel-in-progress: false
@@ -24,6 +27,8 @@ jobs:
       REPO: ${{ github.repository }}
       PR_NUMBER: ${{ inputs.pr || github.event.issue.number }}
       ACTOR: ${{ github.actor }}
+      # Regex of check names that may fail without blocking the merge (temporary, for known-failing checks)
+      IGNORED_CHECKS: '^$'
     steps:
       - uses: actions/checkout@v5
       - name: Check permissions
@@ -39,11 +44,30 @@ jobs:
           [[ "$base" == dev/* ]] || { echo "::error::PR #$PR_NUMBER targets $base, not dev/*"; exit 1; }
           export PR_TITLE=$(jq -r .title pr.json) PR_BODY=$(jq -r '.body // ""' pr.json)
           python3 .github/scripts/changelog.py pr-message > msg.txt
+
+          # GitHub computes mergeability asynchronously; null means not computed yet
+          for i in 1 2 3 4 5 6; do
+            mergeable=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .mergeable)
+            [ "$mergeable" != null ] && break; sleep 5
+          done
+          [ "$mergeable" = true ] || { echo "::error::PR #$PR_NUMBER has merge conflicts (mergeable=$mergeable); update the PR branch first"; exit 1; }
+
+          # Explicitly require all checks on the PR head commit to have passed. Branch protection
+          # would also enforce required checks, but is bypassed if the merging token has bypass rights.
+          gh api --paginate "repos/$REPO/commits/$sha/check-runs" --jq '.check_runs[] | [.name, .status, (.conclusion // "")] | @tsv' > checks.tsv
+          gh api "repos/$REPO/commits/$sha/status" --jq '.statuses[] | [.context, (if .state == "pending" then "in_progress" else "completed" end), .state] | @tsv' >> checks.tsv
+          echo "Checks on $sha:"; cat checks.tsv
+          [ -s checks.tsv ] || { echo "::error::No checks found on $sha"; exit 1; }
+          bad=$(awk -F'\t' -v ign="$IGNORED_CHECKS" '$1 !~ ign && ($2 != "completed" || $3 !~ /^(success|skipped|neutral)$/)' checks.tsv)
+          [ -z "$bad" ] || { echo "::error::Checks pending or failed on $sha:"; echo "$bad"; exit 1; }
           gh api -X PUT "repos/$REPO/pulls/$PR_NUMBER/merge" -f merge_method=squash -f sha="$sha" \
             -f commit_title="$(head -n1 msg.txt)" -f commit_message="$(tail -n +3 msg.txt)" > merge.json
           merged=$(jq -r .sha merge.json)
           { echo "Merged as $merged:"; echo '```'; cat msg.txt; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY" > comment.md
           gh pr comment "$PR_NUMBER" -R "$REPO" -F comment.md
+          # Pushes by GITHUB_TOKEN don't trigger workflows; not needed once merging uses an App token
+          gh workflow run build.yml -R "$REPO" --ref "$base"
+          gh workflow run changelog-guard.yml -R "$REPO" --ref "$base" -f range="$merged~1..$merged"
       - name: Report failure
         if: failure()
-        run: gh pr comment "$PR_NUMBER" -R "$REPO" -b "Merge failed, see ${{ github.server_url }}/$REPO/actions/runs/${{ github.run_id }}"
+        run: gh pr comment "$PR_NUMBER" -R "$REPO" -b "Merge refused/failed, see ${{ github.server_url }}/$REPO/actions/runs/${{ github.run_id }}"
