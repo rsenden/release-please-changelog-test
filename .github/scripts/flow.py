@@ -226,14 +226,6 @@ def commit_errors(rng):
             print("%s %s: release commit, skipped" % (c[:10], subject))
             continue
         parents = git("rev-list", "--parents", "-n1", c).split()[1:]
-        sync_rel = changelog.sync_merge_branch(msg)
-        if sync_rel:
-            git("fetch", "-q", "origin", sync_rel)
-            ok = len(parents) == 2 and is_ancestor(parents[1], "origin/" + sync_rel)
-            print("%s %s: release sync merge, %s" % (c[:10], subject, "OK" if ok else "FAILED"))
-            if not ok:
-                errors.append("%s: sync merge must have 2 parents, the second on %s" % (c[:10], sync_rel))
-            continue
         errs = changelog.check_commit_message(msg, len(parents))
         number = changelog.pr_number_from_subject(subject)
         if number is not None and number not in [pr["number"] for pr in merged_prs(c)]:
@@ -297,10 +289,42 @@ def merge_on_wait(number, sha):
     return check
 
 
+def release_in_progress(dev):
+    """Errors if a release of dev's rel/** counterpart is in progress: merging into dev now would
+    prevent the post-release fast-forward of dev to rel."""
+    rel = counterpart(dev, DEV, REL)
+    errors = ["Release in progress: release PR #%s for %s is open; publish or close it first" % (p["number"], rel)
+              for p in gh_list("pulls?state=open&base=%s" % rel) if p["head"]["ref"] == RELEASE_PR_PREFIX + rel]
+    try:
+        ahead = gh_json("compare/%s...%s" % (dev, rel))["ahead_by"]
+    except RuntimeError:  # rel doesn't exist yet
+        ahead = 0
+    if ahead:
+        errors.append("Release in progress: %s has %d commit(s) not yet synced to %s" % (rel, ahead, dev))
+    return errors
+
+
+def merge(number, sha, *fields, attempts=3):
+    """Merge a PR, returning the merge commit sha. Retries on errors, as the merge API
+    occasionally fails with an empty response; checks whether the PR got merged anyway."""
+    args = [x for f in ("sha=" + sha,) + fields for x in ("-f", f)]
+    for attempt in range(1, attempts + 1):
+        try:
+            return gh_json("pulls/%s/merge" % number, "-X", "PUT", *args)["sha"]
+        except RuntimeError as e:
+            time.sleep(10)
+            pr = get_pr(number)
+            if pr["merged"]:
+                return pr["merge_commit_sha"]
+            if pr["state"] != "open" or pr["head"]["sha"] != sha or attempt == attempts:
+                raise
+            annotate("warning", "Merge attempt %d failed, retrying: %s" % (attempt, e))
+
+
 def cmd_merge_pr(a):
     """Squash-merge a PR into dev/** with a message generated from its changelog block, after
     verifying permissions, review, mergeability and pull_request workflow results. Admins can
-    force a merge, skipping review and workflow requirements."""
+    force a merge, skipping review, workflow and release-freeze requirements."""
     try:
         force = a.force or parse_merge_command(a.command)
         require_permission(a.actor, {"admin"} if force else WRITE_PERMISSIONS,
@@ -320,10 +344,10 @@ def cmd_merge_pr(a):
         errors += verify_checks(sha, event="pull_request", workflows=a.require, all_workflows=True,
                                 ignore=a.ignore, timeout=0 if force else a.timeout,
                                 on_wait=merge_on_wait(a.pr, sha))
+        errors += release_in_progress(base)
         overridden = admin_override(errors, a.actor, "/merge force" if force else None, "merge requirements")
         title, _, body = msg.partition("\n\n")
-        merged = gh_json("pulls/%s/merge" % a.pr, "-X", "PUT", "-f", "merge_method=squash", "-f", "sha=" + sha,
-                         "-f", "commit_title=" + title, "-f", "commit_message=" + body)["sha"]
+        merged = merge(a.pr, sha, "merge_method=squash", "commit_title=" + title, "commit_message=" + body)
     except Exception as e:
         reasons = e.errors if isinstance(e, Refused) else ["Unexpected error: %s" % e]
         comment(a.pr, "Merge refused:\n%s\n\nSee %s" % (bullets(reasons), run_url()))
@@ -390,15 +414,15 @@ def cmd_promote(a):
     rng = "origin/%s..%s" % (rel, sha)
     if not is_ancestor("origin/" + rel, sha):
         raise Refused("%s is not an ancestor of %s; cannot fast-forward" % (rel, sha))
+    # Not overridable: dev would contain commits that aren't on rel, so the post-release dev
+    # sync couldn't fast-forward
+    if sha != head:
+        raise Refused("%s is not the current head of %s (%s)" % (sha, dev, head))
     commits = git("log", "--format=%h %s", rng)
     if not commits:
         raise Refused("Nothing to promote; %s already contains %s" % (rel, sha))
     summary("### Promote `%s` → `%s` at `%s`\nCommits to be released:\n%s" % (dev, rel, sha[:10], code_block(commits)))
-    errors = []
-    # Promoting anything but the current head would make the post-release dev sync fail
-    if sha != head:
-        errors.append("%s is not the current head of %s (%s)" % (sha, dev, head))
-    errors += commit_errors(rng)
+    errors = commit_errors(rng)
     errors += override_errors(rng)
     errors += verify_checks(sha, workflows=a.require, statuses=a.require_status)
     admin_override(errors, a.actor, a.override_reason, "promotion requirements")
@@ -422,42 +446,34 @@ def cmd_publish_release(a):
     if not workflow_states(pr["head"]["sha"], "pull_request"):
         errors.append("No pull_request workflows (changelog override scan) ran on release PR #%s" % pr["number"])
     admin_override(errors, a.actor, a.override_reason, "release requirements")
-    gh_api("pulls/%s/merge" % pr["number"], "-X", "PUT", "-f", "merge_method=merge", "-f", "sha=" + pr["head"]["sha"])
+    merge(pr["number"], pr["head"]["sha"], "merge_method=merge")
     summary("Merged release PR #%s" % pr["number"])
 
 
 def cmd_sync_dev(a):
-    """Fast-forward dev/** to a released rel/** commit; with --merge, merge rel into dev if dev
-    has moved on, otherwise open an issue."""
+    """Fast-forward dev/** to a released rel/** commit; open an issue if dev has moved on."""
     rel = a.branch
     dev = counterpart(rel, REL, DEV)
-    git("fetch", "-q", "origin", dev, rel)
-    sha = a.sha or git("rev-parse", "origin/" + rel).strip()
-    tag = a.tag or "on " + rel
-    if is_ancestor("origin/" + dev, sha):
-        git("push", "origin", "%s:refs/heads/%s" % (sha, dev))
-        summary("Fast-forwarded %s to %s (%s)" % (dev, sha, tag))
+    git("fetch", "-q", "origin", dev)
+    if is_ancestor("origin/" + dev, a.sha):
+        git("push", "origin", "%s:refs/heads/%s" % (a.sha, dev))
+        summary("Fast-forwarded %s to %s (%s)" % (dev, a.sha, a.tag))
         return
-    if is_ancestor(sha, "origin/" + dev):
-        summary("%s already contains %s" % (dev, sha))
-        return
-    if a.merge:
-        require_permission(a.actor, WRITE_PERMISSIONS, "write access")
-        git("checkout", "-q", "--detach", "origin/" + dev)
-        msg = "Merge branch '%s' into %s" % (rel, dev)
-        if run(["git", "merge", "--no-ff", "-m", msg, sha], check=False).returncode != 0:
-            raise Refused("Merging %s into %s results in conflicts; resolve manually" % (rel, dev))
-        git("push", "origin", "HEAD:refs/heads/" + dev)
-        summary("Merged %s (%s) into %s" % (rel, sha, dev))
-        return
+    # Merging rel into dev would hide the dev-only commits from the next release-please run, as
+    # it stops at the release commit; they must be rebased onto rel instead.
     report = ("## :x: Cannot fast-forward `%s` to `%s` after release %s\n"
               "`%s` contains commits that are not on `%s`:\n%s\n"
-              "Release commits that must be brought into `%s`:\n%s\n"
-              "Run the *Release: sync dev* workflow to merge `%s` into `%s`, then close this issue."
-              % (dev, rel, tag, dev, rel, code_block(git("log", "--oneline", "%s..origin/%s" % (sha, dev))),
-                 dev, code_block(git("log", "--oneline", "origin/%s..%s" % (dev, sha))), rel, dev))
+              "Release commits missing from `%s`:\n%s\n"
+              "An admin must rebase the `%s`-only commits onto `%s` and force-push `%s`:\n%s\n"
+              "Promoting the rebased commits requires an admin override reason, as they are no longer "
+              "the merge commits of their PRs."
+              % (dev, rel, a.tag, dev, rel, code_block(git("log", "--oneline", "%s..origin/%s" % (a.sha, dev))),
+                 dev, code_block(git("log", "--oneline", "origin/%s..%s" % (dev, a.sha))), dev, rel, dev,
+                 code_block("git fetch origin\ngit rebase --onto origin/{r} $(git merge-base origin/{r} origin/{d}) "
+                            "origin/{d}\ngit push --force-with-lease=refs/heads/{d}:origin/{d} origin HEAD:refs/heads/{d}"
+                            .format(r=rel, d=dev))))
     summary(report)
-    gh_api("issues", "-f", "title=Release %s: failed to sync %s back to %s" % (tag, rel, dev), "-f", "body=" + report)
+    gh_api("issues", "-f", "title=Release %s: failed to sync %s back to %s" % (a.tag, rel, dev), "-f", "body=" + report)
     raise Refused("%s has moved on since promotion; cannot fast-forward to %s" % (dev, rel))
 
 
@@ -501,10 +517,8 @@ def main(argv):
     sub.choices["publish-release"].add_argument("--timeout", type=int, default=600)
     sp = add("sync-dev", cmd_sync_dev)
     sp.add_argument("--branch", required=True, help="released rel/** branch")
-    sp.add_argument("--sha", help="released commit (default: rel branch head)")
-    sp.add_argument("--tag")
-    sp.add_argument("--merge", action="store_true", help="merge rel into dev if dev has moved on")
-    sp.add_argument("--actor", help="user requesting --merge (requires write access)")
+    sp.add_argument("--sha", required=True)
+    sp.add_argument("--tag", required=True)
 
     a = p.parse_args(argv)
     try:

@@ -36,14 +36,6 @@ RELEASE_SUBJECT_RES = (
     re.compile(r"^chore\([^()]+\): release \S+$"),
     re.compile(r"^Merge pull request #\d+ from \S+/release-please--branches--"),
 )
-# Created by 'flow.py sync-dev --merge' when dev/** moved on before a release was published
-SYNC_SUBJECT_RE = re.compile(r"^Merge branch '(rel/\S+)' into dev/\S+$")
-
-
-def sync_merge_branch(message):
-    """Return the rel/** branch merged by a release sync merge commit, or None."""
-    m = SYNC_SUBJECT_RE.match(normalize(message).split("\n", 1)[0])
-    return m.group(1) if m else None
 
 
 def normalize(text):
