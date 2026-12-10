@@ -17,7 +17,8 @@ Release-As), for example:
     feat: `fcli fod sast-scan start`: Add something
     ```
 
-The block may be empty if the PR has no user-facing changes. Lines starting with '#'
+The block must contain at least one entry; PRs without user-facing changes should use
+types like 'ci:' or 'chore:' that don't produce release notes. Lines starting with '#'
 are ignored, allowing PR templates to include instructions inside the block.
 """
 import os
@@ -72,6 +73,9 @@ def pr_entries(body):
             continue
         errors += check_entry(line, "changelog block line %d" % nr)
         entries.append(line)
+    if not entries:
+        errors.append("changelog block must contain at least one entry; use for example 'ci: ...' "
+                      "or 'chore: ...' for changes that should not appear in release notes")
     return entries, errors
 
 
