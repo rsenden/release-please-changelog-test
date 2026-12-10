@@ -1,11 +1,12 @@
 # Flags BEGIN_COMMIT_OVERRIDE blocks in merged PR descriptions; release-please uses these
 # instead of the actual commit message, so such edits change release notes without a commit.
 name: Changelog override scan
+# The release PR check is the actual gate; edit detection on merged PRs is informational.
+# pull_request_target isn't used as GitHub restricts it on public repositories by default.
 on:
-  # pull_request_target so that edits on merged fork PRs get a token that can comment
-  pull_request_target:
-    types: [edited]
-    branches: ['dev/**']
+  pull_request:
+    types: [edited, opened, synchronize, reopened]
+    branches: ['dev/**', 'rel/**']
   workflow_dispatch:
     inputs:
       branch:
@@ -16,15 +17,14 @@ permissions:
   pull-requests: write
 jobs:
   merged-pr-edited:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged
+    if: github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.pull_request.merged && startsWith(github.event.pull_request.base.ref, 'dev/')
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      # Never check out PR code in pull_request_target workflows
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.event.pull_request.base.ref }}
       - name: Compare override blocks
         env:
           OLD_BODY: ${{ github.event.changes.body.from }}
@@ -40,11 +40,12 @@ jobs:
             echo "> @$ACTOR changed the \`BEGIN_COMMIT_OVERRIDE\` block of this merged PR. Release-please will use it instead of the commit message in the next release's changelog."
             echo; echo "Previous override:"; echo '```'; echo "${old:-<none>}"; echo '```'
             echo "New override:"; echo '```'; echo "${new:-<none>}"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY" > comment.md
-          gh pr comment "$PR_NUMBER" -R "$REPO" -F comment.md
+          # Commenting fails for fork PRs (read-only token); the failed check and summary remain
+          gh pr comment "$PR_NUMBER" -R "$REPO" -F comment.md || true
           echo "::warning::Changelog override changed on merged PR #$PR_NUMBER"
           exit 1
   release-scan:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && startsWith(github.event.pull_request.base.ref, 'rel/'))
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -52,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.branch }}
+          ref: ${{ inputs.branch || github.event.pull_request.base.sha }}
           fetch-depth: 0
       - name: Scan unreleased commits
         run: |
