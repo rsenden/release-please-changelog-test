@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
-"""Changelog helpers for workflow-driven squash merges.
-
-Subcommands:
-  pr-message    Build the squash commit message from PR_TITLE, PR_NUMBER and PR_BODY
-                (environment variables). Prints the message to stdout; exits 1 on errors.
-  check-commit  Validate a commit message read from stdin. Use --parents N to pass the
-                number of parents of the commit. Exits 1 on errors.
-  override      Print the BEGIN_COMMIT_OVERRIDE contents of PR_BODY, if any.
+"""Changelog message logic for workflow-driven squash merges (no git/GitHub access;
+see flow.py for the command-line interface used by the workflows).
 
 PR descriptions must contain exactly one fenced block with info string 'changelog',
 holding one conventional commit entry per line (any type, but no breaking changes or
@@ -21,9 +15,7 @@ The block must contain at least one entry; PRs without user-facing changes shoul
 types like 'ci:' or 'chore:' that don't produce release notes. Lines starting with '#'
 are ignored, allowing PR templates to include instructions inside the block.
 """
-import os
 import re
-import sys
 
 # Types that release-please splits multi-entry commit bodies on, plus 'deps'.
 ENTRY_TYPES = ("feat", "fix", "docs", "style", "refactor", "perf", "test",
@@ -83,37 +75,34 @@ def check_subject_text(subject):
     return ["contains forbidden marker: " + subject] if FORBIDDEN_RE.search(subject) else []
 
 
-def pr_message():
-    title = os.environ.get("PR_TITLE", "")
-    number = os.environ.get("PR_NUMBER", "")
-    body = os.environ.get("PR_BODY", "")
+def build_pr_message(title, number, body):
+    """Return (message, errors) for the squash commit of the given PR."""
     errors = []
     if OVERRIDE_RE.search(normalize(body)):
         errors.append("PR description must not contain BEGIN_COMMIT_OVERRIDE; use the ```changelog block instead")
     entries, entry_errors = pr_entries(body)
     errors += entry_errors
-    summary = TITLE_PR_SUFFIX_RE.sub("", TITLE_PREFIX_RE.sub("", title.strip()))
+    summary = TITLE_PR_SUFFIX_RE.sub("", TITLE_PREFIX_RE.sub("", (title or "").strip()))
     if not summary:
         errors.append("PR title must not be empty")
-    if not number.isdigit():
-        errors.append("PR_NUMBER must be numeric")
+    if not str(number).isdigit():
+        errors.append("PR number must be numeric")
     subject = "chore: %s (#%s)" % (summary, number)
     errors += ["PR title " + e for e in check_subject_text(subject)]
     if errors:
-        return fail(errors)
-    print(subject)
-    if entries:
-        print()
-        print("\n\n".join(entries))
-    return 0
+        return None, errors
+    return subject + "\n\n" + "\n\n".join(entries), []
 
 
-def check_commit(parents):
-    lines = normalize(sys.stdin.read()).rstrip("\n").split("\n")
+def is_release_commit(message):
+    subject = normalize(message).split("\n", 1)[0]
+    return any(r.match(subject) for r in RELEASE_SUBJECT_RES)
+
+
+def check_commit_message(message, parents):
+    """Return errors for a non-release commit message on a dev branch."""
+    lines = normalize(message).rstrip("\n").split("\n")
     subject = lines[0]
-    if any(r.match(subject) for r in RELEASE_SUBJECT_RES):
-        print("Release commit, skipping checks: " + subject)
-        return 0
     errors = []
     if parents != 1:
         errors.append("expected a squash commit with 1 parent, found %d parents" % parents)
@@ -135,35 +124,15 @@ def check_commit(parents):
         if not prev_blank:
             errors.append("line %d: entries must be separated by blank lines: %s" % (nr, line))
         prev_blank = False
-    return fail(errors) if errors else 0
+    return errors
 
 
-def override():
-    m = OVERRIDE_RE.search(normalize(os.environ.get("PR_BODY", "")))
-    if m:
-        print(m.group(1).strip())
-    return 0
+def pr_number_from_subject(subject):
+    m = re.search(r"\(#(\d+)\)$", subject)
+    return int(m.group(1)) if m else None
 
 
-def fail(errors):
-    prefix = "::error::" if os.environ.get("GITHUB_ACTIONS") else "ERROR: "
-    for e in errors:
-        print(prefix + e, file=sys.stderr)
-    return 1
-
-
-def main(argv):
-    cmd = argv[1] if len(argv) > 1 else ""
-    if cmd == "pr-message":
-        return pr_message()
-    if cmd == "check-commit":
-        parents = int(argv[argv.index("--parents") + 1]) if "--parents" in argv else 1
-        return check_commit(parents)
-    if cmd == "override":
-        return override()
-    print(__doc__, file=sys.stderr)
-    return 2
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+def extract_override(body):
+    """Return the BEGIN_COMMIT_OVERRIDE contents of a PR description, or ''."""
+    m = OVERRIDE_RE.search(normalize(body))
+    return m.group(1).strip() if m else ""

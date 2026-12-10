@@ -10,9 +10,12 @@ on:
         required: false
 permissions:
   contents: read
+  pull-requests: read
 jobs:
-  check:
+  changelog-guard:
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -22,15 +25,4 @@ jobs:
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.event.after }}
           RANGE: ${{ inputs.range }}
-        run: |
-          if [ -n "$RANGE" ]; then range="$RANGE"
-          elif [ -n "$AFTER" ] && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then range="$BEFORE..$AFTER"
-          else range="HEAD~1..HEAD"; fi
-          rc=0
-          for c in $(git rev-list --first-parent --reverse "$range"); do
-            parents=$(($(git rev-list --parents -n1 "$c" | wc -w) - 1))
-            echo "::group::$(git log -1 --format='%h %s' "$c")"
-            git log -1 --format=%B "$c" | python3 .github/scripts/changelog.py check-commit --parents "$parents" || rc=1
-            echo "::endgroup::"
-          done
-          exit $rc
+        run: python3 .github/scripts/flow.py check-commits --range "$RANGE" --before "$BEFORE" --after "$AFTER"

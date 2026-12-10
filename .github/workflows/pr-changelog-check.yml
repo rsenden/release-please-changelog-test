@@ -20,6 +20,4 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          python3 .github/scripts/changelog.py pr-message > msg.txt
-          { echo '### Squash commit message preview'; echo '```'; cat msg.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        run: python3 .github/scripts/flow.py pr-message
