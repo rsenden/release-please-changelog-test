@@ -1,0 +1,49 @@
+# Squash-merges a PR into dev/** with a commit message generated from the PR's ```changelog block.
+# Trigger by commenting '/merge' on the PR (requires write access), or run manually with a PR number.
+name: PR merge
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number
+        required: true
+permissions:
+  contents: write
+  pull-requests: write
+concurrency:
+  group: pr-merge
+  cancel-in-progress: false
+jobs:
+  merge:
+    if: github.event_name == 'workflow_dispatch' || (github.event.issue.pull_request && startsWith(github.event.comment.body, '/merge'))
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ inputs.pr || github.event.issue.number }}
+      ACTOR: ${{ github.actor }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check permissions
+        run: |
+          perm=$(gh api "repos/$REPO/collaborators/$ACTOR/permission" --jq .permission)
+          case "$perm" in admin|maintain|write) echo "$ACTOR has $perm permission";;
+            *) echo "::error::$ACTOR has '$perm' permission; write access required"; exit 1;; esac
+      - name: Merge
+        run: |
+          gh api "repos/$REPO/pulls/$PR_NUMBER" > pr.json
+          state=$(jq -r .state pr.json); base=$(jq -r .base.ref pr.json); sha=$(jq -r .head.sha pr.json)
+          [ "$state" = open ] || { echo "::error::PR #$PR_NUMBER is $state"; exit 1; }
+          [[ "$base" == dev/* ]] || { echo "::error::PR #$PR_NUMBER targets $base, not dev/*"; exit 1; }
+          export PR_TITLE=$(jq -r .title pr.json) PR_BODY=$(jq -r '.body // ""' pr.json)
+          python3 .github/scripts/changelog.py pr-message > msg.txt
+          gh api -X PUT "repos/$REPO/pulls/$PR_NUMBER/merge" -f merge_method=squash -f sha="$sha" \
+            -f commit_title="$(head -n1 msg.txt)" -f commit_message="$(tail -n +3 msg.txt)" > merge.json
+          merged=$(jq -r .sha merge.json)
+          { echo "Merged as $merged:"; echo '```'; cat msg.txt; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY" > comment.md
+          gh pr comment "$PR_NUMBER" -R "$REPO" -F comment.md
+      - name: Report failure
+        if: failure()
+        run: gh pr comment "$PR_NUMBER" -R "$REPO" -b "Merge failed, see ${{ github.server_url }}/$REPO/actions/runs/${{ github.run_id }}"

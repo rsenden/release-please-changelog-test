@@ -1,0 +1,24 @@
+# Validates the ```changelog block in PR descriptions and previews the resulting squash commit.
+name: PR changelog check
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+    branches: ['dev/**']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      # Use the script from the base branch, not from the (untrusted) PR branch
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+      - name: Validate changelog block
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 .github/scripts/changelog.py pr-message > msg.txt
+          { echo '### Squash commit message preview'; echo '```'; cat msg.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

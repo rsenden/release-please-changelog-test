@@ -1,0 +1,74 @@
+# Flags BEGIN_COMMIT_OVERRIDE blocks in merged PR descriptions; release-please uses these
+# instead of the actual commit message, so such edits change release notes without a commit.
+name: Changelog override scan
+on:
+  # pull_request_target so that edits on merged fork PRs get a token that can comment
+  pull_request_target:
+    types: [edited]
+    branches: ['dev/**']
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Release branch to scan for unreleased commits
+        default: rel/v1.x
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  merged-pr-edited:
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # Never check out PR code in pull_request_target workflows
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Compare override blocks
+        env:
+          OLD_BODY: ${{ github.event.changes.body.from }}
+          NEW_BODY: ${{ github.event.pull_request.body }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          old=$(PR_BODY="$OLD_BODY" python3 .github/scripts/changelog.py override)
+          new=$(PR_BODY="$NEW_BODY" python3 .github/scripts/changelog.py override)
+          if [ "$old" = "$new" ]; then echo "Override block unchanged"; exit 0; fi
+          { echo "> [!WARNING]"
+            echo "> @$ACTOR changed the \`BEGIN_COMMIT_OVERRIDE\` block of this merged PR. Release-please will use it instead of the commit message in the next release's changelog."
+            echo; echo "Previous override:"; echo '```'; echo "${old:-<none>}"; echo '```'
+            echo "New override:"; echo '```'; echo "${new:-<none>}"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY" > comment.md
+          gh pr comment "$PR_NUMBER" -R "$REPO" -F comment.md
+          echo "::warning::Changelog override changed on merged PR #$PR_NUMBER"
+          exit 1
+  release-scan:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+      - name: Scan unreleased commits
+        run: |
+          tag=$(git describe --tags --abbrev=0)
+          echo "Scanning $tag..HEAD"
+          found=0
+          for c in $(git rev-list --first-parent "$tag..HEAD"); do
+            for pr in $(gh api "repos/$REPO/commits/$c/pulls" --jq ".[] | select(.merge_commit_sha == \"$c\") | .number"); do
+              ov=$(PR_BODY="$(gh api "repos/$REPO/pulls/$pr" --jq '.body // ""')" python3 .github/scripts/changelog.py override)
+              [ -z "$ov" ] && continue
+              found=1
+              echo "::warning::PR #$pr has a changelog override that replaces the message of commit ${c:0:10}"
+              { echo "### PR #$pr overrides commit ${c:0:10}"
+                echo "Commit message:"; echo '```'; git log -1 --format=%B "$c"; echo '```'
+                echo "Override used by release-please:"; echo '```'; echo "$ov"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            done
+          done
+          [ $found = 0 ] && echo "No changelog overrides found" >> "$GITHUB_STEP_SUMMARY"
+          exit $found
