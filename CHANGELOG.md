@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.2.0](https://github.com/rsenden/release-please-changelog-test/compare/v1.1.2...v1.2.0) (2026-12-10)
+
+
+### Features
+
+* Publish draft releases once assets are uploaded ([31437a1](https://github.com/rsenden/release-please-changelog-test/commit/31437a164e4b77d4ed714ee94552a739aa22d086))
+
+
+### Bug Fixes
+
+* Fix review gate handling (fixes [#33](https://github.com/rsenden/release-please-changelog-test/issues/33)) ([3172f8c](https://github.com/rsenden/release-please-changelog-test/commit/3172f8ce02dd7442e680faf0fca1df6abe52e5ed))
+
 ## [1.1.2](https://github.com/rsenden/release-please-changelog-test/compare/v1.1.1...v1.1.2) (2026-12-10)
 
 
