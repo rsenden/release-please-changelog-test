@@ -1,0 +1,17 @@
+name: release-please
+on:
+  push:
+    branches: ['rel/**']
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  release-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: googleapis/release-please-action@v5
+        with:
+          skip-github-release: true
+          target-branch: rel/v1.x
+          release-type: simple
