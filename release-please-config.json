@@ -1,0 +1,6 @@
+{
+  "release-type": "simple",
+  "draft": true,
+  "force-tag-creation": true,
+  "packages": { ".": {} }
+}

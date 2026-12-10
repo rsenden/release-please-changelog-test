@@ -1,5 +1,5 @@
-# Promotes a dev/** commit to the corresponding rel/** branch (fast-forward), after verifying
-# that build and functional tests passed for that commit. Release-please then updates the release PR.
+# Promotes the dev/** head to the corresponding rel/** branch (fast-forward) after verifying the
+# commits to be released, build and functional test results. Release-please then updates the release PR.
 name: 'Release: promote'
 run-name: 'Release: promote ${{ inputs.branch }} ${{ inputs.sha }}'
 on:
@@ -11,33 +11,33 @@ on:
       sha:
         description: Expected dev branch head commit (default; current head)
         required: false
+      override_reason:
+        description: Admins only; promote despite failed requirements, for this reason
+        required: false
 permissions:
-  contents: write
-  actions: write
-  statuses: read
-  checks: read
+  contents: read
 concurrency:
-  group: release-${{ inputs.branch }}
+  group: release
   cancel-in-progress: false
 jobs:
   promote:
     runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
+      - id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - id: promote
-        name: Verify and fast-forward
+          token: ${{ steps.app-token.outputs.token }}
+      - name: Verify and fast-forward
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           DEV: ${{ inputs.branch }}
           SHA: ${{ inputs.sha }}
+          REASON: ${{ inputs.override_reason }}
         run: >-
-          python3 .github/scripts/flow.py promote --branch "$DEV" --sha "$SHA"
-          --require build --require changelog-guard --require functional-tests
-      # Pushes by GITHUB_TOKEN don't trigger workflows; not needed once using an App token
-      - name: Trigger release build
-        env:
-          REL: ${{ steps.promote.outputs.rel }}
-        run: gh workflow run build.yml -R "$GITHUB_REPOSITORY" --ref "$REL"
+          python3 .github/scripts/flow.py promote --branch "$DEV" --sha "$SHA" --actor "$GITHUB_ACTOR"
+          --override-reason "$REASON" --require 'Build and release' --require-status functional-tests

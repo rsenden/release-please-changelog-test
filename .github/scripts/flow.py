@@ -2,7 +2,7 @@
 """Git and GitHub operations for the PR merge and release workflows.
 
 Workflows call this script rather than embedding shell logic, so shared logic like
-check verification, fast-forwarding and override detection is implemented once.
+check verification, fast-forwarding and changelog validation is implemented once.
 Requires git, an authenticated gh CLI (GH_TOKEN) and GITHUB_REPOSITORY. Expected
 failures are reported as '::error::' annotations with exit code 1.
 
@@ -19,9 +19,11 @@ import time
 import changelog
 
 DEV, REL = "dev/", "rel/"
+RELEASE_PR_PREFIX = "release-please--branches--"
 OK_CONCLUSIONS = {"success", "skipped", "neutral"}
-STATE_RANK = {"success": 0, "pending": 1, "failure": 2}
 WRITE_PERMISSIONS = {"admin", "maintain", "write"}
+# Posted by the review skill (or manually) to mark a PR head commit as reviewed
+REVIEW_MARKER_RE = re.compile(r"<!--\s*pr-reviewed:\s*([0-9a-f]{40})\s*-->")
 
 
 class Refused(Exception):
@@ -71,6 +73,16 @@ def comment(number, body):
     gh_api("issues/%s/comments" % number, "-f", "body=" + body)
 
 
+def permission(user):
+    return gh_json("collaborators/%s/permission" % user)["permission"]
+
+
+def require_permission(user, allowed, what):
+    perm = permission(user)
+    if perm not in allowed:
+        raise Refused("%s has '%s' permission; %s required" % (user, perm, what))
+
+
 def run_url():
     return "%s/%s/actions/runs/%s" % (os.environ.get("GITHUB_SERVER_URL", "https://github.com"),
                                      repo(), os.environ.get("GITHUB_RUN_ID", "?"))
@@ -103,6 +115,10 @@ def code_block(text):
     return "```\n%s\n```" % (text or "<none>")
 
 
+def bullets(items):
+    return "\n".join("- " + i for i in items)
+
+
 def counterpart(branch, from_prefix, to_prefix):
     if not branch.startswith(from_prefix):
         raise Refused("%s is not a %s* branch" % (branch, from_prefix))
@@ -118,52 +134,119 @@ def get_pr(number):
     return gh_json("pulls/%s" % number)
 
 
+def admin_override(errors, actor, reason, what):
+    """Turn errors into warnings if an admin provided an override reason; raise otherwise."""
+    if not errors:
+        return []
+    if not reason:
+        raise Refused(*errors)
+    require_permission(actor, {"admin"}, "admin permission to override " + what)
+    for e in errors:
+        annotate("warning", "Overridden by %s: %s" % (actor, e))
+    summary("### :warning: %s overridden by @%s\nReason: %s\n\n%s" % (what, actor, reason, bullets(errors)))
+    return errors
+
+
 # ---- Checks ------------------------------------------------------------------------
 
-def check_states(sha):
-    """Latest state ('success', 'pending' or 'failure') per check run name and status context."""
+def workflow_states(sha, event=None):
+    """State ('success', 'pending' or 'failure') of the most recent run of each workflow for sha."""
+    latest = {}
+    for r in gh_list("actions/runs?head_sha=%s&per_page=100" % sha, "workflow_runs"):
+        if event and r["event"] != event:
+            continue
+        if r["name"] not in latest or r["created_at"] > latest[r["name"]]["created_at"]:
+            latest[r["name"]] = r
     states = {}
-
-    def add(name, state):
-        if STATE_RANK[state] >= STATE_RANK.get(states.get(name), -1):
-            states[name] = state
-
-    for r in gh_list("commits/%s/check-runs" % sha, "check_runs"):
-        add(r["name"], "pending" if r["status"] != "completed"
-            else "success" if r["conclusion"] in OK_CONCLUSIONS else "failure")
-    for s in gh_json("commits/%s/status" % sha)["statuses"]:
-        add(s["context"], {"success": "success", "pending": "pending"}.get(s["state"], "failure"))
+    for name, r in latest.items():
+        if r["status"] != "completed" or r["conclusion"] == "action_required":
+            states[name] = "pending"
+        else:
+            states[name] = "success" if r["conclusion"] in OK_CONCLUSIONS else "failure"
     return states
 
 
-def verify_checks(sha, required=(), all_checks=False, ignore=None, timeout=0, on_wait=None):
-    """Require the given checks (or all checks, except those matching ignore) to have
-    succeeded on sha, waiting up to timeout seconds for pending or missing checks."""
+def status_states(sha):
+    """Latest state per commit status context."""
+    return {s["context"]: {"success": "success", "pending": "pending"}.get(s["state"], "failure")
+            for s in gh_json("commits/%s/status" % sha)["statuses"]}
+
+
+def verify_checks(sha, event=None, workflows=(), all_workflows=False, ignore=None, statuses=(),
+                  timeout=0, on_wait=None):
+    """Require workflow runs (the named ones, or all for the given event except those matching
+    ignore) and commit statuses to have succeeded on sha, waiting up to timeout seconds for
+    pending or missing ones. Returns a list of errors."""
     ignore_re = re.compile(ignore) if ignore else None
     deadline = time.monotonic() + timeout
     while True:
-        states = check_states(sha)
-        relevant = {n: s for n, s in states.items() if all_checks and not (ignore_re and ignore_re.search(n))}
-        relevant.update({n: states.get(n, "missing") for n in required})
+        wf = workflow_states(sha, event)
+        relevant = {n: s for n, s in wf.items() if all_workflows and not (ignore_re and ignore_re.search(n))}
+        relevant.update({n: wf.get(n, "missing") for n in workflows})
+        if statuses:
+            st = status_states(sha)
+            relevant.update({"status " + n: st.get(n, "missing") for n in statuses})
         failed = sorted(n for n, s in relevant.items() if s == "failure")
         pending = sorted("%s (%s)" % (n, s) for n, s in relevant.items() if s in ("pending", "missing"))
-        errors = []
-        if failed:
-            errors.append("Checks failed on %s: %s" % (sha[:10], ", ".join(failed)))
-        if all_checks and not states:
-            errors.append("No checks found on %s" % sha[:10])
+        errors = ["Failed on %s: %s" % (sha[:10], ", ".join(failed))] if failed else []
         if not errors and not pending:
-            print("Checks passed on %s: %s" % (sha[:10], ", ".join(sorted(relevant))))
-            return
+            print("Passed on %s: %s" % (sha[:10], ", ".join(sorted(relevant))))
+            return []
         if errors or time.monotonic() >= deadline:
             if pending:
-                errors.append("Checks not completed on %s%s: %s"
+                errors.append("Not completed on %s%s: %s"
                               % (sha[:10], " after %ds" % timeout if timeout else "", ", ".join(pending)))
-            raise Refused(*errors)
+            return errors
         print("Waiting for: " + ", ".join(pending), flush=True)
         time.sleep(20)
         if on_wait:
             on_wait()
+
+
+def reviewer(pr, sha):
+    """User who approved or marked the given PR head commit as reviewed, if any."""
+    for r in gh_list("pulls/%s/reviews" % pr["number"]):
+        if r["state"] == "APPROVED" and r["commit_id"] == sha:
+            return r["user"]["login"]
+    for c in reversed(gh_list("issues/%s/comments" % pr["number"])):
+        m = REVIEW_MARKER_RE.search(c["body"] or "")
+        if m and m.group(1) == sha and permission(c["user"]["login"]) in WRITE_PERMISSIONS:
+            return c["user"]["login"]
+    return None
+
+
+def commit_errors(rng):
+    """Validate first-parent commits in rng: each must be a squash merge of a PR, created by
+    the merge workflow (or a release-please commit)."""
+    errors = []
+    for c in git("rev-list", "--first-parent", "--reverse", rng).split():
+        msg = git("log", "-1", "--format=%B", c)
+        subject = msg.split("\n", 1)[0]
+        if changelog.is_release_commit(msg):
+            print("%s %s: release commit, skipped" % (c[:10], subject))
+            continue
+        parents = len(git("rev-list", "--parents", "-n1", c).split()) - 1
+        errs = changelog.check_commit_message(msg, parents)
+        number = changelog.pr_number_from_subject(subject)
+        if number is not None and number not in [pr["number"] for pr in merged_prs(c)]:
+            errs.append("commit is not the merge commit of PR #%s" % number)
+        print("%s %s: %s" % (c[:10], subject, "FAILED" if errs else "OK"))
+        errors += ["%s: %s" % (c[:10], e) for e in errs]
+    return errors
+
+
+def override_errors(rng):
+    """Report PRs merged in rng that have a BEGIN_COMMIT_OVERRIDE block."""
+    errors = []
+    for c in git("rev-list", "--first-parent", rng).split():
+        for pr in merged_prs(c):
+            ov = changelog.extract_override(pr["body"])
+            if ov:
+                errors.append("PR #%s has a changelog override that replaces the message of commit %s"
+                              % (pr["number"], c[:10]))
+                summary("### PR #%s overrides commit %s\nCommit message:\n%s\nOverride used by release-please:\n%s"
+                        % (pr["number"], c[:10], code_block(git("log", "-1", "--format=%B", c)), code_block(ov)))
+    return errors
 
 
 # ---- Commands ----------------------------------------------------------------------
@@ -191,13 +274,29 @@ def wait_mergeable(number):
     raise Refused("PR #%s is not mergeable (mergeable=%s, state=%s)" % (number, pr["mergeable"], pr["mergeable_state"]))
 
 
+def parse_merge_command(text):
+    """Returns the force flag for a '/merge [force]' comment."""
+    words = (text or "/merge").strip().split("\n", 1)[0].split()
+    if words[0] != "/merge" or len(words) > 2 or (len(words) == 2 and words[1] != "force"):
+        raise Refused("Usage: '/merge' or (admins only) '/merge force'")
+    return len(words) == 2
+
+
+def merge_on_wait(number, sha):
+    def check():
+        if get_pr(number)["head"]["sha"] != sha:
+            raise Refused("PR #%s was updated while waiting for checks; re-run /merge" % number)
+    return check
+
+
 def cmd_merge_pr(a):
-    """Squash-merge a PR into dev/** with a message generated from its changelog block,
-    after verifying permissions, mergeability and that all checks passed."""
+    """Squash-merge a PR into dev/** with a message generated from its changelog block, after
+    verifying permissions, review, mergeability and pull_request workflow results. Admins can
+    force a merge, skipping review and workflow requirements."""
     try:
-        perm = gh_json("collaborators/%s/permission" % a.actor)["permission"]
-        if perm not in WRITE_PERMISSIONS:
-            raise Refused("%s has '%s' permission; write access required" % (a.actor, perm))
+        force = a.force or parse_merge_command(a.command)
+        require_permission(a.actor, {"admin"} if force else WRITE_PERMISSIONS,
+                           "admin permission for '/merge force'" if force else "write access")
         pr = get_pr(a.pr)
         base, sha = pr["base"]["ref"], pr["head"]["sha"]
         if pr["state"] != "open":
@@ -207,49 +306,36 @@ def cmd_merge_pr(a):
         if errors:
             raise Refused(*errors)
         wait_mergeable(a.pr)
-
-        def head_unchanged():
-            if get_pr(a.pr)["head"]["sha"] != sha:
-                raise Refused("PR #%s was updated while waiting for checks; re-run /merge" % a.pr)
-
-        verify_checks(sha, all_checks=True, ignore=a.ignore_checks, timeout=a.timeout, on_wait=head_unchanged)
+        by = reviewer(pr, sha)
+        errors = [] if by else ["PR #%s head %s has not been reviewed (approving review or review marker comment)"
+                                % (a.pr, sha[:10])]
+        errors += verify_checks(sha, event="pull_request", workflows=a.require, all_workflows=True,
+                                ignore=a.ignore, timeout=0 if force else a.timeout,
+                                on_wait=merge_on_wait(a.pr, sha))
+        overridden = admin_override(errors, a.actor, "/merge force" if force else None, "merge requirements")
         title, _, body = msg.partition("\n\n")
         merged = gh_json("pulls/%s/merge" % a.pr, "-X", "PUT", "-f", "merge_method=squash", "-f", "sha=" + sha,
                          "-f", "commit_title=" + title, "-f", "commit_message=" + body)["sha"]
     except Exception as e:
         reasons = e.errors if isinstance(e, Refused) else ["Unexpected error: %s" % e]
-        comment(a.pr, "Merge refused:\n%s\n\nSee %s" % ("\n".join("- " + r for r in reasons), run_url()))
+        comment(a.pr, "Merge refused:\n%s\n\nSee %s" % (bullets(reasons), run_url()))
         raise
-    report = "Merged as %s:\n%s" % (merged, code_block(msg))
+    report = "Merged as %s (reviewed by %s):\n%s" % (merged, "@" + by if by else "nobody", code_block(msg))
+    if overridden:
+        report += "\n:warning: Forced by @%s, ignoring:\n%s" % (a.actor, bullets(overridden))
     summary(report)
     comment(a.pr, report)
-    output("sha", merged)
-    output("base", base)
 
 
 def cmd_check_commits(a):
-    """Validate first-parent commits on a dev branch: each must be a squash merge of a PR,
-    created by the merge workflow (or a release-please commit)."""
+    """Validate first-parent commits on a dev branch (see commit_errors)."""
     if a.range:
         rng = a.range
     elif a.before and a.after and a.before.strip("0"):
         rng = "%s..%s" % (a.before, a.after)
     else:
         rng = "HEAD~1..HEAD"
-    errors = []
-    for c in git("rev-list", "--first-parent", "--reverse", rng).split():
-        msg = git("log", "-1", "--format=%B", c)
-        subject = msg.split("\n", 1)[0]
-        if changelog.is_release_commit(msg):
-            print("%s %s: release commit, skipped" % (c[:10], subject))
-            continue
-        parents = len(git("rev-list", "--parents", "-n1", c).split()) - 1
-        commit_errors = changelog.check_commit_message(msg, parents)
-        number = changelog.pr_number_from_subject(subject)
-        if number is not None and number not in [pr["number"] for pr in merged_prs(c)]:
-            commit_errors.append("commit is not the merge commit of PR #%s" % number)
-        print("%s %s: %s" % (c[:10], subject, "FAILED" if commit_errors else "OK"))
-        errors += ["%s: %s" % (c[:10], e) for e in commit_errors]
+    errors = commit_errors(rng)
     if errors:
         raise Refused(*errors)
 
@@ -276,50 +362,60 @@ def cmd_scan_overrides(a):
     """Fail if any PR merged since the last tag on ref has a BEGIN_COMMIT_OVERRIDE block."""
     tag = git("describe", "--tags", "--abbrev=0", a.ref)
     print("Scanning %s..%s" % (tag, a.ref))
-    errors = []
-    for c in git("rev-list", "--first-parent", "%s..%s" % (tag, a.ref)).split():
-        for pr in merged_prs(c):
-            ov = changelog.extract_override(pr["body"])
-            if ov:
-                errors.append("PR #%s has a changelog override that replaces the message of commit %s"
-                              % (pr["number"], c[:10]))
-                summary("### PR #%s overrides commit %s\nCommit message:\n%s\nOverride used by release-please:\n%s"
-                        % (pr["number"], c[:10], code_block(git("log", "-1", "--format=%B", c)), code_block(ov)))
+    errors = override_errors("%s..%s" % (tag, a.ref))
     if errors:
         raise Refused(*errors)
     summary("No changelog overrides found in %s..%s" % (tag, a.ref))
 
 
 def cmd_promote(a):
-    """Fast-forward rel/** to the current dev/** head after verifying required checks."""
+    """Fast-forward rel/** to the current dev/** head after verifying the commits to be
+    released and required workflows/statuses. Admins can override with a reason."""
     dev = a.branch
     rel = counterpart(dev, DEV, REL)
+    require_permission(a.actor, WRITE_PERMISSIONS, "write access")
     git("fetch", "-q", "origin", dev, rel)
     head = git("rev-parse", "origin/" + dev)
     sha = run(["git", "rev-parse", "--verify", "-q", (a.sha or head) + "^{commit}"], check=False).stdout.strip()
     if not sha:
         raise Refused("Unknown commit %s" % a.sha)
+    rng = "origin/%s..%s" % (rel, sha)
+    if not is_ancestor("origin/" + rel, sha):
+        raise Refused("%s is not an ancestor of %s; cannot fast-forward" % (rel, sha))
+    commits = git("log", "--format=%h %s", rng)
+    if not commits:
+        raise Refused("Nothing to promote; %s already contains %s" % (rel, sha))
+    summary("### Promote `%s` → `%s` at `%s`\nCommits to be released:\n%s" % (dev, rel, sha[:10], code_block(commits)))
     errors = []
     # Promoting anything but the current head would make the post-release dev sync fail
     if sha != head:
         errors.append("%s is not the current head of %s (%s)" % (sha, dev, head))
-    if not is_ancestor("origin/" + rel, sha):
-        errors.append("%s is not an ancestor of %s; cannot fast-forward" % (rel, sha))
-    commits = git("log", "--format=%h %s", "origin/%s..%s" % (rel, sha))
-    if not commits:
-        errors.append("Nothing to promote; %s already contains %s" % (rel, sha))
-    try:
-        verify_checks(sha, required=a.require)
-    except Refused as e:
-        errors += e.errors
-    summary("### Promote `%s` → `%s` at `%s`\nCommits to be released:\n%s" % (dev, rel, sha[:10], code_block(commits)))
-    if errors:
-        raise Refused(*errors)
+    errors += commit_errors(rng)
+    errors += override_errors(rng)
+    errors += verify_checks(sha, workflows=a.require, statuses=a.require_status)
+    admin_override(errors, a.actor, a.override_reason, "promotion requirements")
     if a.dry_run:
         summary("Dry run; not pushing")
         return
     git("push", "origin", "%s:refs/heads/%s" % (sha, rel))
-    output("rel", rel)
+
+
+def cmd_publish_release(a):
+    """Merge the open release-please PR for rel/** after verifying its workflow results."""
+    rel = a.branch
+    counterpart(rel, REL, DEV)
+    require_permission(a.actor, WRITE_PERMISSIONS, "write access")
+    prs = [p for p in gh_list("pulls?state=open&base=%s" % rel) if p["head"]["ref"] == RELEASE_PR_PREFIX + rel]
+    if len(prs) != 1:
+        raise Refused("Expected 1 open release PR for %s, found %d" % (rel, len(prs)))
+    pr = prs[0]
+    summary("### Publish release PR #%s: %s" % (pr["number"], pr["title"]))
+    errors = verify_checks(pr["head"]["sha"], event="pull_request", all_workflows=True, timeout=a.timeout)
+    if not workflow_states(pr["head"]["sha"], "pull_request"):
+        errors.append("No pull_request workflows (changelog override scan) ran on release PR #%s" % pr["number"])
+    admin_override(errors, a.actor, a.override_reason, "release requirements")
+    gh_api("pulls/%s/merge" % pr["number"], "-X", "PUT", "-f", "merge_method=merge", "-f", "sha=" + pr["head"]["sha"])
+    summary("Merged release PR #%s" % pr["number"])
 
 
 def cmd_sync_dev(a):
@@ -343,7 +439,7 @@ def cmd_sync_dev(a):
 
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(dest="command", required=True)
+    sub = p.add_subparsers(dest="command_name", required=True)
 
     def add(name, func):
         sp = sub.add_parser(name, help=func.__doc__, description=func.__doc__)
@@ -354,8 +450,11 @@ def main(argv):
     sp = add("merge-pr", cmd_merge_pr)
     sp.add_argument("--pr", required=True)
     sp.add_argument("--actor", required=True)
-    sp.add_argument("--ignore-checks", help="regex of check names that may fail or be pending")
-    sp.add_argument("--timeout", type=int, default=1800, help="seconds to wait for pending checks")
+    sp.add_argument("--command", help="PR comment that triggered the merge ('/merge [force]')")
+    sp.add_argument("--force", action="store_true", help="admins only; skip review and workflow requirements")
+    sp.add_argument("--require", action="append", default=[], help="workflow that must have run (repeatable)")
+    sp.add_argument("--ignore", help="regex of workflow names that may fail or be pending")
+    sp.add_argument("--timeout", type=int, default=1800, help="seconds to wait for pending workflows")
     sp = add("check-commits", cmd_check_commits)
     sp.add_argument("--range")
     sp.add_argument("--before")
@@ -365,11 +464,17 @@ def main(argv):
     sp.add_argument("--actor", required=True)
     sp = add("scan-overrides", cmd_scan_overrides)
     sp.add_argument("--ref", default="HEAD")
-    sp = add("promote", cmd_promote)
-    sp.add_argument("--branch", required=True)
+    for name, func in (("promote", cmd_promote), ("publish-release", cmd_publish_release)):
+        sp = add(name, func)
+        sp.add_argument("--branch", required=True)
+        sp.add_argument("--actor", required=True)
+        sp.add_argument("--override-reason", help="admins only; turn failed requirements into warnings")
+    sp = sub.choices["promote"]
     sp.add_argument("--sha")
-    sp.add_argument("--require", action="append", default=[], help="check that must have succeeded (repeatable)")
+    sp.add_argument("--require", action="append", default=[], help="workflow that must have succeeded (repeatable)")
+    sp.add_argument("--require-status", action="append", default=[], help="commit status that must be successful")
     sp.add_argument("--dry-run", action="store_true")
+    sub.choices["publish-release"].add_argument("--timeout", type=int, default=600)
     sp = add("sync-dev", cmd_sync_dev)
     sp.add_argument("--branch", required=True, help="released rel/** branch")
     sp.add_argument("--sha", required=True)

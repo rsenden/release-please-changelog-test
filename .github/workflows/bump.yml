@@ -1,0 +1,14 @@
+# Simulates fcli's bump-shared-github.yml: a push-triggered workflow that also runs on PR branches.
+# It isn't a PR check, so its result must not block /merge. Fails if the commit message contains [fail-bump].
+name: Bump (simulated)
+on:
+  push:
+    branches-ignore: ['dev/**', 'rel/**', 'release-please--**']
+permissions:
+  contents: read
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: if git log -1 --format=%B | grep -q '\[fail-bump\]'; then echo "::error::Simulated bump failure"; exit 1; fi

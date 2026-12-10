@@ -1,5 +1,6 @@
 # Squash-merges a PR into dev/** with a commit message generated from the PR's ```changelog block.
-# Trigger by commenting '/merge' on the PR (requires write access), or run manually with a PR number.
+# Trigger by commenting '/merge' (write access) or '/merge force' (admins) on the PR, or run manually.
+# Uses a GitHub App token, so the merge triggers push workflows.
 name: PR merge
 on:
   issue_comment:
@@ -9,12 +10,12 @@ on:
       pr:
         description: PR number
         required: true
+      force:
+        description: Skip review and workflow requirements (admins only)
+        type: boolean
+        default: false
 permissions:
-  contents: write
-  pull-requests: write
-  checks: read
-  statuses: read
-  actions: write
+  contents: read
 # Per PR: GitHub keeps only one pending run per group, so a global group would cancel queued
 # merges of other PRs (and every PR comment triggers this workflow).
 concurrency:
@@ -24,23 +25,23 @@ jobs:
   merge:
     if: github.event_name == 'workflow_dispatch' || (github.event.issue.pull_request && startsWith(github.event.comment.body, '/merge'))
     runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
-      REPO: ${{ github.repository }}
-      PR_NUMBER: ${{ inputs.pr || github.event.issue.number }}
-      ACTOR: ${{ github.actor }}
-      # Regex of check names that may fail without blocking the merge (temporary, for known-failing checks)
-      IGNORED_CHECKS: ''
     steps:
+      - id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      # Never check out PR code here; this job has access to the App token
       - uses: actions/checkout@v5
-      - id: merge
-        name: Merge
-        run: python3 .github/scripts/flow.py merge-pr --pr "$PR_NUMBER" --actor "$ACTOR" --ignore-checks "$IGNORED_CHECKS"
-      # Pushes by GITHUB_TOKEN don't trigger workflows; not needed once merging uses an App token
-      - name: Trigger post-merge workflows
+      - name: Merge
         env:
-          BASE: ${{ steps.merge.outputs.base }}
-          SHA: ${{ steps.merge.outputs.sha }}
-        run: |
-          gh workflow run build.yml -R "$REPO" --ref "$BASE"
-          gh workflow run changelog-guard.yml -R "$REPO" --ref "$BASE" -f range="$SHA~1..$SHA"
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ inputs.pr || github.event.issue.number }}
+          ACTOR: ${{ github.actor }}
+          COMMAND: ${{ github.event.comment.body }}
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        # All workflows triggered by pull_request events must pass; add --ignore '<regex>' for
+        # workflows that may fail (temporary, for known-failing workflows)
+        run: >-
+          python3 .github/scripts/flow.py merge-pr --pr "$PR_NUMBER" --actor "$ACTOR" --command "$COMMAND" $FORCE
+          --require 'PR changelog check'

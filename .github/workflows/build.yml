@@ -1,4 +1,5 @@
 # Simulates fcli's ci.yml: release-please on rel/**, build, release PR, publish, and sync rel back to dev.
+# Releases are created as drafts and published once all assets have been uploaded.
 name: Build and release
 on:
   push:
@@ -6,8 +7,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
-  pull-requests: write
-  issues: write
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: false
@@ -18,48 +17,84 @@ jobs:
       release_created: ${{ steps.rp.outputs.release_created }}
       tag_name: ${{ steps.rp.outputs.tag_name }}
     steps:
+      - id: app-token
+        if: startsWith(github.ref_name, 'rel/')
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
       - id: rp
         if: startsWith(github.ref_name, 'rel/')
         uses: googleapis/release-please-action@v5
         with:
+          token: ${{ steps.app-token.outputs.token }}
           skip-github-pull-request: true
           target-branch: ${{ github.ref_name }}
-          release-type: simple
   build:
     needs: create-release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - name: Build
+        env:
+          # Simulates unavailable runners: fail the first N attempts of rel/** builds
+          FAIL_ATTEMPTS: ${{ startsWith(github.ref_name, 'rel/') && vars.SIM_REL_BUILD_FAIL_ATTEMPTS || 0 }}
         run: |
-          echo "Building $GITHUB_SHA"
+          echo "Building $GITHUB_SHA (attempt $GITHUB_RUN_ATTEMPT)"
           if git log -1 --format=%B | grep -q '\[fail-build\]'; then echo "::error::Simulated build failure"; exit 1; fi
+          if [ "$GITHUB_RUN_ATTEMPT" -le "${FAIL_ATTEMPTS:-0}" ]; then echo "::error::Simulated runner failure"; exit 1; fi
+          echo "asset for $GITHUB_SHA" > asset.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets
+          path: asset.txt
+          overwrite: true
   release-pr:
     needs: build
     if: startsWith(github.ref_name, 'rel/')
     runs-on: ubuntu-latest
     steps:
+      - id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
       - uses: googleapis/release-please-action@v5
         with:
+          token: ${{ steps.app-token.outputs.token }}
           skip-github-release: true
           target-branch: ${{ github.ref_name }}
-          release-type: simple
   publish:
     needs: [create-release, build]
-    if: needs.create-release.outputs.release_created == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "Publishing ${{ needs.create-release.outputs.tag_name }}"
-  sync-dev:
-    needs: [create-release, publish]
     if: needs.create-release.outputs.release_created == 'true'
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.create-release.outputs.tag_name }}
     steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: assets
+      - name: Upload assets and publish draft release
+        run: |
+          gh release upload "$TAG" asset.txt --clobber -R "$GITHUB_REPOSITORY"
+          gh release edit "$TAG" --draft=false -R "$GITHUB_REPOSITORY"
+  sync-dev:
+    needs: [create-release, publish]
+    if: needs.create-release.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
       - name: Fast-forward dev to rel
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG: ${{ needs.create-release.outputs.tag_name }}
         run: python3 .github/scripts/flow.py sync-dev --branch "$GITHUB_REF_NAME" --sha "$GITHUB_SHA" --tag "$TAG"
