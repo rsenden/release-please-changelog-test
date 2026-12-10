@@ -46,11 +46,15 @@ jobs:
           python3 .github/scripts/changelog.py pr-message > msg.txt
 
           # GitHub computes mergeability asynchronously; null means not computed yet
-          for i in 1 2 3 4 5 6; do
-            mergeable=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .mergeable)
-            [ "$mergeable" != null ] && break; sleep 5
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            read -r mergeable mstate < <(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '"\(.mergeable|tostring) \(.mergeable_state)"')
+            [ "$mergeable" != null ] && [ "$mstate" != unknown ] && break; sleep 3
           done
-          [ "$mergeable" = true ] || { echo "::error::PR #$PR_NUMBER has merge conflicts (mergeable=$mergeable); update the PR branch first"; exit 1; }
+          case "$mergeable/$mstate" in
+            true/*) ;;
+            false/dirty) echo "::error::PR #$PR_NUMBER has merge conflicts; update the PR branch first"; exit 1;;
+            *) echo "::error::PR #$PR_NUMBER is not mergeable (mergeable=$mergeable, state=$mstate)"; exit 1;;
+          esac
 
           # Explicitly require all checks on the PR head commit to have passed. Branch protection
           # would also enforce required checks, but is bypassed if the merging token has bypass rights.
