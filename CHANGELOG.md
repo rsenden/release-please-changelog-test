@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.3.0](https://github.com/rsenden/release-please-changelog-test/compare/v1.2.1...v1.3.0) (2026-12-10)
+
+
+### Features
+
+* Add feature during release freeze ([fb01e9f](https://github.com/rsenden/release-please-changelog-test/commit/fb01e9f21fa9bc2df005323352f0878d0dee7f6f))
+
+
+### Bug Fixes
+
+* Fix under ruleset ([f19941c](https://github.com/rsenden/release-please-changelog-test/commit/f19941cdfdf30d48f4e578fbad128f9ed9ba3a65))
+
 ## [1.2.1](https://github.com/rsenden/release-please-changelog-test/compare/v1.2.0...v1.2.1) (2026-12-10)
 
 
