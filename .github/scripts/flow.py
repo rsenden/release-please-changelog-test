@@ -225,8 +225,16 @@ def commit_errors(rng):
         if changelog.is_release_commit(msg):
             print("%s %s: release commit, skipped" % (c[:10], subject))
             continue
-        parents = len(git("rev-list", "--parents", "-n1", c).split()) - 1
-        errs = changelog.check_commit_message(msg, parents)
+        parents = git("rev-list", "--parents", "-n1", c).split()[1:]
+        sync_rel = changelog.sync_merge_branch(msg)
+        if sync_rel:
+            git("fetch", "-q", "origin", sync_rel)
+            ok = len(parents) == 2 and is_ancestor(parents[1], "origin/" + sync_rel)
+            print("%s %s: release sync merge, %s" % (c[:10], subject, "OK" if ok else "FAILED"))
+            if not ok:
+                errors.append("%s: sync merge must have 2 parents, the second on %s" % (c[:10], sync_rel))
+            continue
+        errs = changelog.check_commit_message(msg, len(parents))
         number = changelog.pr_number_from_subject(subject)
         if number is not None and number not in [pr["number"] for pr in merged_prs(c)]:
             errs.append("commit is not the merge commit of PR #%s" % number)
@@ -419,21 +427,37 @@ def cmd_publish_release(a):
 
 
 def cmd_sync_dev(a):
-    """Fast-forward dev/** to a released rel/** commit; open an issue if dev has moved on."""
+    """Fast-forward dev/** to a released rel/** commit; with --merge, merge rel into dev if dev
+    has moved on, otherwise open an issue."""
     rel = a.branch
     dev = counterpart(rel, REL, DEV)
-    git("fetch", "-q", "origin", dev)
-    if is_ancestor("origin/" + dev, a.sha):
-        git("push", "origin", "%s:refs/heads/%s" % (a.sha, dev))
-        summary("Fast-forwarded %s to %s (%s)" % (dev, a.sha, a.tag))
+    git("fetch", "-q", "origin", dev, rel)
+    sha = a.sha or git("rev-parse", "origin/" + rel).strip()
+    tag = a.tag or "on " + rel
+    if is_ancestor("origin/" + dev, sha):
+        git("push", "origin", "%s:refs/heads/%s" % (sha, dev))
+        summary("Fast-forwarded %s to %s (%s)" % (dev, sha, tag))
+        return
+    if is_ancestor(sha, "origin/" + dev):
+        summary("%s already contains %s" % (dev, sha))
+        return
+    if a.merge:
+        require_permission(a.actor, WRITE_PERMISSIONS, "write access")
+        git("checkout", "-q", "--detach", "origin/" + dev)
+        msg = "Merge branch '%s' into %s" % (rel, dev)
+        if run(["git", "merge", "--no-ff", "-m", msg, sha], check=False).returncode != 0:
+            raise Refused("Merging %s into %s results in conflicts; resolve manually" % (rel, dev))
+        git("push", "origin", "HEAD:refs/heads/" + dev)
+        summary("Merged %s (%s) into %s" % (rel, sha, dev))
         return
     report = ("## :x: Cannot fast-forward `%s` to `%s` after release %s\n"
               "`%s` contains commits that are not on `%s`:\n%s\n"
-              "Release commits that must be brought into `%s` manually:\n%s"
-              % (dev, rel, a.tag, dev, rel, code_block(git("log", "--oneline", "%s..origin/%s" % (a.sha, dev))),
-                 dev, code_block(git("log", "--oneline", "origin/%s..%s" % (dev, a.sha)))))
+              "Release commits that must be brought into `%s`:\n%s\n"
+              "Run the *Release: sync dev* workflow to merge `%s` into `%s`, then close this issue."
+              % (dev, rel, tag, dev, rel, code_block(git("log", "--oneline", "%s..origin/%s" % (sha, dev))),
+                 dev, code_block(git("log", "--oneline", "origin/%s..%s" % (dev, sha))), rel, dev))
     summary(report)
-    gh_api("issues", "-f", "title=Release %s: failed to sync %s back to %s" % (a.tag, rel, dev), "-f", "body=" + report)
+    gh_api("issues", "-f", "title=Release %s: failed to sync %s back to %s" % (tag, rel, dev), "-f", "body=" + report)
     raise Refused("%s has moved on since promotion; cannot fast-forward to %s" % (dev, rel))
 
 
@@ -477,8 +501,10 @@ def main(argv):
     sub.choices["publish-release"].add_argument("--timeout", type=int, default=600)
     sp = add("sync-dev", cmd_sync_dev)
     sp.add_argument("--branch", required=True, help="released rel/** branch")
-    sp.add_argument("--sha", required=True)
-    sp.add_argument("--tag", required=True)
+    sp.add_argument("--sha", help="released commit (default: rel branch head)")
+    sp.add_argument("--tag")
+    sp.add_argument("--merge", action="store_true", help="merge rel into dev if dev has moved on")
+    sp.add_argument("--actor", help="user requesting --merge (requires write access)")
 
     a = p.parse_args(argv)
     try:
