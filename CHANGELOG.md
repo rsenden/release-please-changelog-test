@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/rsenden/release-please-changelog-test/compare/v1.2.0...v1.2.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* Fix something before release ([d719437](https://github.com/rsenden/release-please-changelog-test/commit/d71943738ff4bca5659250201907ef8dc4f05c87))
+
 ## [1.2.0](https://github.com/rsenden/release-please-changelog-test/compare/v1.1.2...v1.2.0) (2026-12-10)
 
 
