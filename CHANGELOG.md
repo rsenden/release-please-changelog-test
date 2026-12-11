@@ -1,5 +1,12 @@
 # Changelog (edited on dev)
 
+## [1.3.3](https://github.com/rsenden/release-please-changelog-test/compare/v1.3.2...v1.3.3) (2026-12-11)
+
+
+### Bug Fixes
+
+* E releasable fix ([1694ea7](https://github.com/rsenden/release-please-changelog-test/commit/1694ea73918d3bb8c89d9c9c1376cbf09e477b4e))
+
 ## [1.3.2](https://github.com/rsenden/release-please-changelog-test/compare/v1.3.1...v1.3.2) (2026-12-11)
 
 
