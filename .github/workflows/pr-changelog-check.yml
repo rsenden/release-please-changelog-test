@@ -3,9 +3,10 @@ name: PR changelog check
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
-    branches: ['dev/**']
+    branches-ignore: ['rel/**']
 permissions:
   contents: read
+  pull-requests: read
 jobs:
   check:
     if: github.event.pull_request.state == 'open'
@@ -17,7 +18,6 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
       - name: Validate changelog block
         env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
+          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: python3 .github/scripts/flow.py pr-message
+        run: python3 .github/scripts/flow.py pr-message --pr "$PR_NUMBER"
